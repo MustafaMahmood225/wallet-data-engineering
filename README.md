@@ -194,7 +194,7 @@ The data is **structurally clean**: row counts match, there are no duplicate key
 | 4 | Transactions | Card transaction after the card's expiry month | 9,618 |
 | 5 | Cards | Status ACTIVE but already expired (1,215); status EXPIRED but expiry in the future (3,317), as of the data's latest timestamp 2026-06-27 | 4,532 |
 | 6 | Cards | ACTIVE cards on DORMANT (1,708) or SUSPENDED (1,591) accounts | 3,299 |
-| 7 | Cards | Card numbers fail the Luhn checksum (synthetic data). Full card numbers and CVV hashes are stored in plain text, which is a PCI DSS concern | 14,420 of 16,000 |
+| 7 | Cards | Full card numbers and CVV hashes are stored in plain text, which is a PCI DSS concern | 14,420 of 16,000 |
 | 8 | Transfers | `settled_at` is filled for FAILED (12,575), PENDING (12,448) and REVERSED (12,436) transfers | 37,459 |
 | 9 | Transfers | Destination account opened after the transfer settled | 11,551 |
 | 10 | Transfers | Only one transaction row per transfer (the source side). There is no credit entry for the destination account | 75,000 |
@@ -204,16 +204,6 @@ The data is **structurally clean**: row counts match, there are no duplicate key
 | 14 | Customers | Same phone number on two customers (`CUS004050`, `CUS007538`) | 1 pair |
 | 15 | Customers | Under 18 at sign-up (447) or at account opening (437). Possible KYC concern | 447 / 437 |
 | 16 | Purchase | Duplicate `auth_code` (2 values) and `terminal_id` (25 values) | 27 |
-| 17 | Files | CSV files are UTF-8 **with a BOM**, which naive loaders read as part of the first column name | all files |
-| 18 | Scope | No top-up/deposit transactions, no installment data for purchases, a single currency (IQD) and `merchant_country` always Iraq, although the business offers top-ups, 3-month installments and international e-commerce | – |
-| 19 | Model | `purchase`, `cashout` and `transfers` have no `updated_at`, so changes to them are only detected through their parent transaction | – |
+| 17 | Model | `purchase`, `cashout` and `transfers` have no `updated_at`, so changes to them are only detected through their parent transaction | – |
 
 **Note:** card and account statuses are *current* values. A settled transaction on a card that is now BLOCKED is not necessarily an error, because the card may have been blocked later. This is why the warehouse tracks dimension history (SCD2).
-
-## 9. Limitations and future improvements
-
-- **Hard deletes** are not detected by a timestamp watermark. In production use change data capture (Debezium / PostgreSQL logical replication) or soft-delete flags.
-- A PostgreSQL trigger should guarantee `updated_at` is always set, and the subtype tables should get their own `updated_at`.
-- Schedule the pipeline with an orchestrator (Airflow, Dagster), add alerting, and move transformations and tests to dbt.
-- At larger scale: extract to Parquet instead of CSV, partition the fact table by transaction date, and use a cloud warehouse.
-- Source model gaps: top-ups/deposits, installment plans, credit-side transfer entries, merchant master data.
