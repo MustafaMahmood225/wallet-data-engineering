@@ -1,0 +1,219 @@
+# Digital Wallet – Data Engineer Technical Assessment
+
+This repository contains my solution to the two tasks:
+
+1. **Operational database:** a PostgreSQL database built from the provided ERD and loaded with the provided CSV files.
+2. **Data warehouse + ETL:** a DuckDB star-schema warehouse, fed by an incremental Python/SQL pipeline that inserts new rows, updates changed rows and keeps history.
+
+```mermaid
+flowchart LR
+    A["CSV files"] -->|"Task 1: psql \copy"| B[("PostgreSQL<br/>wallet_db (OLTP)")]
+    B -->|"Extract changed rows<br/>(psycopg COPY → CSV)"| C["DuckDB<br/>staging schema"]
+    C -->|"Transform + load<br/>(SQL, one transaction)"| D[("DuckDB dw schema<br/>star schema")]
+```
+
+## 1. Products used
+
+| Layer | Product | Why |
+|---|---|---|
+| Operational database | **PostgreSQL 19** | Open-source ACID relational database; enforces the ERD's primary keys, foreign keys, UNIQUE and NOT NULL rules |
+| Data warehouse | **DuckDB 2.0.1** | Column based analytical (OLAP) database that runs as a single file with no server, so it is easy to reproduce, fast bulk loading and analytical SQL |
+| ETL | **Python 3** with **psycopg 3** | Extracts changed rows from PostgreSQL, runs the SQL steps in order, handles the transaction and logs each run |
+
+
+## 2. Repository structure
+
+```
+wallet-data-engineering/
+├── README.md
+├── requirements.txt                  # duckdb, psycopg
+├── data/                             # the provided CSV files (not committed)
+├── 01_operational_db/                # Task 1
+│   ├── 01_create_database.sql        # creates wallet_db
+│   ├── 02_create_tables.sql          # 7 tables from the ERD + constraints + indexes
+│   ├── 03_load_data.sql              # loads the CSVs (one transaction, re-runnable)
+│   ├── 04_validate_load.sql          # row counts + supertype/subtype matching
+│   └── 05_data_quality_checks.sql    # proves every data issue listed in section 8
+└── 02_data_warehouse/                # Task 2
+    ├── 01_create_warehouse.sql       # staging + star schema + ETL control tables
+    ├── 02_transform_load.sql         # SCD2 dimensions, fact upsert, watermarks
+    ├── 03_validate_warehouse.sql     # warehouse checks
+    ├── run_etl.py                    # the pipeline: extract → staging → transform/load
+    ├── query.py                      # helper to run SQL against the warehouse
+    └── test_incremental_update.sql   # simulates source changes to demonstrate updates
+```
+
+## 3. How to run
+
+**Prerequisites:** PostgreSQL with `psql` on the PATH, Python 3, and the provided CSV files in `data/`.
+
+### Task 1: operational database
+
+```powershell
+$env:PGPASSWORD = "<postgres password>"
+psql -U postgres -d postgres  -f 01_operational_db/01_create_database.sql
+psql -U postgres -d wallet_db -f 01_operational_db/02_create_tables.sql
+psql -U postgres -d wallet_db -f 01_operational_db/03_load_data.sql
+psql -U postgres -d wallet_db -f 01_operational_db/04_validate_load.sql
+psql -U postgres -d wallet_db -f 01_operational_db/05_data_quality_checks.sql
+```
+
+### Task 2: warehouse and ETL
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+.\.venv\Scripts\python.exe 02_data_warehouse/run_etl.py      # run 1: full load
+.\.venv\Scripts\python.exe 02_data_warehouse/run_etl.py      # run 2: nothing changed, extracts 0 rows
+.\.venv\Scripts\python.exe 02_data_warehouse/query.py 03_validate_warehouse.sql
+
+# demonstrate incremental updates
+psql -U postgres -d wallet_db -f 02_data_warehouse/test_incremental_update.sql
+.\.venv\Scripts\python.exe 02_data_warehouse/run_etl.py      # run 3: only the changes
+```
+
+## 4. Task 1: operational database design
+
+- The 7 tables follow the ERD exactly: column names, data types, lengths, and the PK / FK / UNIQUE / NULL rules.
+- **Supertype/subtype ("specializes"):** `transactions` holds the fields every transaction shares. Each subtype's primary key (`purchase_id`, `cashout_id`, `transfer_id`) is also a foreign key to `transactions.reference_number`, which is UNIQUE. This guarantees every subtype row has exactly one parent transaction.
+- The table is named `transactions` (plural) because `TRANSACTION` is an SQL keyword.
+- Money columns use `NUMERIC(18,2)`, never floating point.
+- Extra CHECK constraints: positive amounts, non-negative fees, expiry month 1–12, no transfer to the same account.
+- Indexes on every foreign key column (PostgreSQL does not create these automatically) and on `updated_at` (used by the incremental extract).
+- The load uses `\copy` inside one transaction, loading parents before children. The script empties the tables first, so it can be re-run safely.
+
+**Load validation** (`04_validate_load.sql`): all 7 row counts match `validation_summary.csv` (10,000 / 11,000 / 16,000 / 225,000 / 75,000 / 75,000 / 75,000), and every transaction has exactly one matching row in its own subtype table.
+
+![CSV load output](docs/task1_load.png)
+
+![Load validation: all row counts OK](docs/task1_validation.png)
+
+![ERD generated by pgAdmin from the database](docs/task1_erd.png)
+
+## 5. Task 2: data warehouse design
+
+A **star schema** in the `dw` schema.
+
+**Grain:** `fact_transaction` has one row per transaction (the lowest level available), so it can be aggregated any way.
+
+| Table | Type | Key | Notes |
+|---|---|---|---|
+| `fact_transaction` | Fact | `transaction_id` | Measures: `amount`, `fee_amount`. The three subtypes are folded in: merchant, cash-out channel/fee/location, and transfer destination/method/settled time |
+| `fact_account_balance` | Fact | account + time | Each observed account balance over time |
+| `dim_customer` | Dimension, **SCD2** | `customer_sk` | Names trimmed, email lower-cased |
+| `dim_account` | Dimension, **SCD2** | `account_sk` | Type and status history. Balance is kept in `fact_account_balance` so that frequent balance changes don't create new versions |
+| `dim_card` | Dimension, **SCD2** | `card_sk` | Card number **masked** (last 4 digits), `cvv_hash` **not copied** (PCI DSS) |
+| `dim_merchant` | Dimension | `merchant_sk` | Name + category + country (there is no merchant ID in the source) |
+| `dim_date` | Dimension | `date_key` (YYYYMMDD) | 2020–2030. `is_weekend` uses the Iraqi weekend (Friday–Saturday) |
+
+```mermaid
+erDiagram
+    FACT_TRANSACTION }o--|| DIM_DATE : date_key
+    FACT_TRANSACTION }o--|| DIM_CUSTOMER : customer_sk
+    FACT_TRANSACTION }o--|| DIM_ACCOUNT : "account_sk / counterparty_account_sk"
+    FACT_TRANSACTION }o--|| DIM_CARD : card_sk
+    FACT_TRANSACTION }o--|| DIM_MERCHANT : merchant_sk
+    FACT_ACCOUNT_BALANCE }o--|| DIM_ACCOUNT : account_sk
+    FACT_ACCOUNT_BALANCE }o--|| DIM_DATE : date_key
+```
+
+Other design points:
+
+- **Surrogate keys** on all dimensions, because SCD2 creates several rows per business key.
+- **Unknown member** (`-1`) rows, so that e.g. transfers, which have no card, still join (`card_sk = -1`) instead of being dropped.
+- **Point-in-time joins:** each fact row links to the dimension version that was valid *when the transaction happened*. Each record's first version is valid from 1900-01-01, so historical transactions always find a match.
+
+## 6. ETL process
+
+`run_etl.py` runs these steps:
+
+1. **Create** all warehouse objects if missing (`01_create_warehouse.sql`).
+2. **Extract:** for each source table, export the rows with `updated_at` later than the stored **watermark** from PostgreSQL to a CSV file (psycopg `COPY ... TO STDOUT`). Then bulk-load the file into the matching `staging` table. All 7 queries run in one read-only, REPEATABLE READ transaction, so they see a consistent snapshot. The subtype tables have no `updated_at`, so they are extracted through their parent transaction.
+3. **Transform + load** in **one DuckDB transaction** (`02_transform_load.sql`):
+   - **SCD2 dimensions:** fingerprint the tracked columns with an MD5 hash, close the current version when the hash changes (`valid_to`, `is_current = false`), and insert the new version.
+   - **Fact upsert:** delete the fact rows for the extracted `transaction_id`s and insert their new versions.
+   - Append new account balances.
+   - **Move the watermarks** to the latest `updated_at` loaded.
+4. **Log** the run in `dw.etl_run_log`. On any error everything is rolled back and the watermarks don't move, so the next run retries the same rows.
+
+The pipeline is **idempotent**: running it again without source changes extracts 0 rows and changes nothing.
+
+### Results
+
+| Run | Rows extracted | Outcome |
+|---|---|---|
+| 1: full load | 487,000 | `fact_transaction` 225,000; `dim_customer` 10,001; `dim_account` 11,001; `dim_card` 16,001 (each + 1 unknown member); `dim_merchant` 46,726; `fact_account_balance` 11,000. Took 5.2 s |
+| 2: no source changes | 0 | No table changed |
+| 3: after `test_incremental_update.sql` | 7 | `fact_transaction` 225,001 (1 new purchase inserted, 1 pending transaction updated to SETTLED); new SCD2 versions in `dim_customer` and `dim_card`; `dim_account` unchanged (only the balance changed); 1 new `fact_account_balance` row |
+
+**Validation** (`03_validate_warehouse.sql`): 0 duplicate transactions, 0 fact rows with a missing account, customer, card, merchant or transfer destination, and exactly one current version per customer.
+
+**SCD2 history after run 3:**
+
+| customer_sk | customer_id | phone_number | valid_from | valid_to | is_current |
+|---|---|---|---|---|---|
+| 1 | CUS000001 | +9647738394987 | 1900-01-01 | 2026-12-14 17:56:13 | false |
+| 10001 | CUS000001 | +9647700000001 | 2026-12-14 17:56:13 | 9999-12-31 | true |
+
+| card_sk | card_id | card_status | valid_from | valid_to | is_current |
+|---|---|---|---|---|---|
+| 2 | CRD000002 | ACTIVE | 1900-01-01 | 2026-12-14 17:56:13 | false |
+| 16001 | CRD000002 | BLOCKED | 2026-12-14 17:56:13 | 9999-12-31 | true |
+
+![Run 1: full load](docs/etl_run1_full_load.png)
+
+![Run 2: no source changes, 0 rows extracted](docs/etl_run2_no_changes.png)
+
+![Run 3: incremental update](docs/etl_run3_incremental.png)
+
+![SCD2 history for CUS000001 and CRD000002](docs/scd2_history.png)
+
+
+## 7. Assumptions
+
+1. All timestamps are local time (Asia/Baghdad) and are stored without a time zone, as in the source.
+2. `transactions.reference_number` is the link to the subtype row (`PUR…` → purchase, `CSH…` → cashout, `TRF…` → transfers), as the ID prefixes and `validation_summary.csv` confirm.
+3. For transfers, `transactions.account_id` is the **source** account (true for all 75,000 transfers).
+4. `amount` is always positive. Direction comes from `transaction_type`.
+5. The source updates `updated_at` on every change and never hard-deletes rows. The watermark approach depends on this.
+6. Data issues were **loaded as-is and documented**, not silently fixed or dropped. Financial records should not be altered by a pipeline, and the decision belongs to the data owner.
+7. Status columns in the source hold the **current** state only. History is captured from the first warehouse load onwards.
+8. A merchant is identified by name + category + country, because there is no merchant ID.
+9. Full card numbers and CVV hashes are not needed for analytics, so they are not copied into the warehouse.
+
+## 8. Data observations and issues
+
+The data is **structurally clean**: row counts match, there are no duplicate keys, no orphan foreign keys, every transaction has exactly one subtype row, all amounts are positive and there are no self-transfers. The **business logic**, however, has many inconsistencies. Every number below can be reproduced with `01_operational_db/05_data_quality_checks.sql` (counts are from the original data, before `test_incremental_update.sql`).
+
+| # | Area | Issue | Count |
+|---|---|---|---|
+| 1 | Purchase | `merchant_category` contradicts the category in `merchant_name` (e.g. `GENERIC_CLOTHING_MERCHANT_00231` → *Travel*). All 6,000 merchants appear under several categories | 68,822 of 75,000 |
+| 2 | Transactions | Transaction dated before its account was opened | 34,588 |
+| 3 | Transactions | Card transaction dated before the card was issued | 19,323 |
+| 4 | Transactions | Card transaction after the card's expiry month | 9,618 |
+| 5 | Cards | Status ACTIVE but already expired (1,215); status EXPIRED but expiry in the future (3,317), as of the data's latest timestamp 2026-06-27 | 4,532 |
+| 6 | Cards | ACTIVE cards on DORMANT (1,708) or SUSPENDED (1,591) accounts | 3,299 |
+| 7 | Cards | Card numbers fail the Luhn checksum (synthetic data). Full card numbers and CVV hashes are stored in plain text, which is a PCI DSS concern | 14,420 of 16,000 |
+| 8 | Transfers | `settled_at` is filled for FAILED (12,575), PENDING (12,448) and REVERSED (12,436) transfers | 37,459 |
+| 9 | Transfers | Destination account opened after the transfer settled | 11,551 |
+| 10 | Transfers | Only one transaction row per transfer (the source side). There is no credit entry for the destination account | 75,000 |
+| 11 | Cash-out | Fee greater than or equal to the cash-out amount. Fees range from 0.01% to 405% of the amount | 51 |
+| 12 | Cash-out | `location` city differs from the city in the transaction `description` | 71,255 of 75,000 |
+| 13 | Cash-out | `card_id` presence doesn't follow the channel: 10,711 ATM cash-outs have no card, while some AGENT/BRANCH cash-outs do | 31,954 with a card |
+| 14 | Customers | Same phone number on two customers (`CUS004050`, `CUS007538`) | 1 pair |
+| 15 | Customers | Under 18 at sign-up (447) or at account opening (437). Possible KYC concern | 447 / 437 |
+| 16 | Purchase | Duplicate `auth_code` (2 values) and `terminal_id` (25 values) | 27 |
+| 17 | Files | CSV files are UTF-8 **with a BOM**, which naive loaders read as part of the first column name | all files |
+| 18 | Scope | No top-up/deposit transactions, no installment data for purchases, a single currency (IQD) and `merchant_country` always Iraq, although the business offers top-ups, 3-month installments and international e-commerce | – |
+| 19 | Model | `purchase`, `cashout` and `transfers` have no `updated_at`, so changes to them are only detected through their parent transaction | – |
+
+**Note:** card and account statuses are *current* values. A settled transaction on a card that is now BLOCKED is not necessarily an error, because the card may have been blocked later. This is why the warehouse tracks dimension history (SCD2).
+
+## 9. Limitations and future improvements
+
+- **Hard deletes** are not detected by a timestamp watermark. In production use change data capture (Debezium / PostgreSQL logical replication) or soft-delete flags.
+- A PostgreSQL trigger should guarantee `updated_at` is always set, and the subtype tables should get their own `updated_at`.
+- Schedule the pipeline with an orchestrator (Airflow, Dagster), add alerting, and move transformations and tests to dbt.
+- At larger scale: extract to Parquet instead of CSV, partition the fact table by transaction date, and use a cloud warehouse.
+- Source model gaps: top-ups/deposits, installment plans, credit-side transfer entries, merchant master data.

@@ -1,0 +1,6 @@
+data/
+*.duckdb
+*.duckdb.wal
+.venv/
+__pycache__/
+02_data_warehouse/extract/
