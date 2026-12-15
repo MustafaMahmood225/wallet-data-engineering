@@ -194,7 +194,7 @@ The data is **structurally clean**: row counts match, there are no duplicate key
 | 4 | Transactions | Card transaction after the card's expiry month | 9,618 |
 | 5 | Cards | Status ACTIVE but already expired (1,215); status EXPIRED but expiry in the future (3,317), as of the data's latest timestamp 2026-06-27 | 4,532 |
 | 6 | Cards | ACTIVE cards on DORMANT (1,708) or SUSPENDED (1,591) accounts | 3,299 |
-| 7 | Cards | Full card numbers and CVV hashes are stored in plain text, which is a PCI DSS concern | 14,420 of 16,000 |
+| 7 | Cards | Full card numbers and CVV hashes are stored in plain text, which is a PCI DSS concern | all 16,000 cards |
 | 8 | Transfers | `settled_at` is filled for FAILED (12,575), PENDING (12,448) and REVERSED (12,436) transfers | 37,459 |
 | 9 | Transfers | Destination account opened after the transfer settled | 11,551 |
 | 10 | Transfers | Only one transaction row per transfer (the source side). There is no credit entry for the destination account | 75,000 |
